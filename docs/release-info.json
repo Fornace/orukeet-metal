@@ -1,0 +1,23 @@
+{
+  "what": "Orukeet speech recognition on Apple Silicon: NeMo-Speech.cpp v0.3.0 on Metal with Orukeet's Metal patches and TDT streaming (bin/orukeet, bin/nemo-speech)",
+  "requires": "macOS 13.3+, Apple Silicon (Metal)",
+  "runtime": {
+    "nemo_speech_cpp": "v0.3.0 (20999cc921d2b14aa58708f61756a8b2e787ba20), llama.cpp bd4f514db14d87fded667787a7a963bfbaa98e89",
+    "preset": "metal-server, ITN on (static SentencePiece and ITN deps), deployment target 13.3",
+    "patches": [
+      "nemo/0001-metal-relative-position-cache.patch (Oruk-AI/orukeet, verbatim)",
+      "llama.cpp/0001-metal-asr-kernels-and-fusions.patch (Oruk-AI/orukeet 0021+0022, ported)",
+      "nemo/0002-offline-transducer-streaming.patch (RedecodeStreamRunner)"
+    ]
+  },
+  "models": {
+    "models/orukeet-v0.1.0-q8.gguf": {"source": "huggingface oruk/orukeet @ 555136b50265a132d4cea0d35560c26fc4f657ab", "license": "CC-BY-SA-4.0"},
+    "models/Nemotron-3-Diarization.q8_0.gguf": {"source": "huggingface nvidia/Nemotron-3-Diarization @ f667ed73aee57d40cc39428eb768b4fd87a0a29e", "license": "OpenMDW-1.1"},
+    "models/silero-v6.2.0.gguf": {"source": "silero-vad 6.2.0 pip package, converted with NeMo-Speech.cpp convert_model.py silero", "license": "MIT"},
+    "share/orukeet/itn": {"source": "NeMo-Speech.cpp v0.3.0 release itn_configs.tar.bz2 (en, es, fr, de)", "license": "see licenses/NOTICE-itn-grammars"}
+  },
+  "measured_m5_max": {
+    "speed": "40 Italian clips (242.7 s) in 1.194 s, 203x realtime, median clip 28.0 ms; Orukeet runtime 1.194 s; NeMo-Speech.cpp 0.3.0 release 1.513 s, 0.2.0 release 1.509 s",
+    "parity": "transcripts and word times identical to Orukeet's runtime on 40/40 clips; WER 3.88% vs reference text"
+  }
+}

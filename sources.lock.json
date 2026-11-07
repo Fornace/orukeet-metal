@@ -1,0 +1,27 @@
+{
+  "nemo": {
+    "repository": "https://github.com/NVIDIA/NeMo-Speech.cpp.git",
+    "tag": "v0.3.0",
+    "commit": "20999cc921d2b14aa58708f61756a8b2e787ba20"
+  },
+  "submodules": {
+    "llama.cpp": "bd4f514db14d87fded667787a7a963bfbaa98e89",
+    "third_party/cpp-httplib": "62d899feac3cf9215a55f2b43da250fdd98d2156"
+  },
+  "patches": {
+    "nemo": [
+      "patches/nemo/0001-metal-relative-position-cache.patch",
+      "patches/nemo/0002-offline-transducer-streaming.patch"
+    ],
+    "llama.cpp": [
+      "patches/llama.cpp/0001-metal-asr-kernels-and-fusions.patch"
+    ]
+  },
+  "dependencies": "scripts/build_sentencepiece_static.sh and STATIC=1 scripts/build_itn_deps.sh from the pinned NeMo-Speech.cpp, which pin their own sources",
+  "configure": "scripts/configure.sh metal-server -DGGML_NATIVE=OFF -DNEMO_SPEECH_BUILD_GRPC=OFF -DNEMO_SPEECH_WITH_GRPC=OFF -DNEMO_SPEECH_WITH_NORM=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3",
+  "orukeet_upstream": {
+    "repository": "https://github.com/Oruk-AI/orukeet",
+    "commit": "24dedf1",
+    "runtime_patches": "runtime/ggml-patches/0021, 0022 (ported), runtime/nemo-patches/0001 (verbatim)"
+  }
+}

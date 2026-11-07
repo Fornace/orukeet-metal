@@ -1,0 +1,29 @@
+# orukeet-metal
+
+NeMo-Speech.cpp v0.3.0 on Metal with Orukeet as the default ASR model (`orukeet`, `nemo-speech`). Read `README.md`
+first; engineering log, measurements and rejected designs: `HANDOFF.md`.
+
+- Build: `make` (`tools/build.sh`: pinned sources from `sources.lock.json`, the three patches in `patches/`, static
+  SentencePiece and ITN through upstream's scripts, `metal-server` preset). Release: `make stage`, then `make publish`.
+- Parity before a patch change lands: `tools/asr_bench.c` built against the new `lib/` and against Orukeet's runtime
+  (`~/Models/orukeet/runtime-metal-998c3376955a`) on the 40 dev clips (`tools/prep16k.py`), then `tools/parity.py`:
+  transcripts and word times identical 40/40. Ops: `test-backend-ops -b MTL0` for SHORT_CONV_FUSION,
+  LSTM_GATES_FUSION, IM2COL, CPY, MUL_MAT (all pass).
+- Features end to end: `tools/features.sh ROOT OUT ...` against an installed tree.
+- Benchmarks under `fornace-gpu-lock run`, interleaved with the reference runtimes.
+- The Orukeet model is unstable on some truncated windows (drops a span or drifts into English); every runtime does
+  the same. Streaming commits only words two consecutive decodes agree on; never emit a single decode as final.
+
+## Homes
+
+| What | Where |
+|---|---|
+| Code | `~/works/repos/orukeet-metal`, `matchbox::github/Fornace/orukeet-metal` |
+| Release (binaries, libraries, models, ITN grammars, licences, release.json) | R2 `fornace-models/orukeet-20261108/`, public `https://pub-06296f388be24ad49bd4b3555598523b.r2.dev/orukeet-20261108/` |
+| Local install | `~/Models/orukeet-current` via `~/works/repos/mac-models/install.sh orukeet` |
+| Release staging copy | `~/works/artifacts/fornace-audio-releases/orukeet-20261108` |
+| Upstream sources | `~/works/reference/NeMo-Speech.cpp`, `~/works/reference/orukeet` (Oruk-AI, read-only) |
+| Orukeet's own runtime (parity reference) | `~/Models/orukeet/runtime-metal-998c3376955a`, model `~/Models/orukeet/models/orukeet-v0.1.0-q8.gguf` |
+| Scratch (measurements, test inputs) | `~/works/scratch/orukeet-metal/` |
+| Team skill | `fornace-speech` |
+| Family | `~/works/repos/melband-metal`, `~/works/repos/reuse-metal` |

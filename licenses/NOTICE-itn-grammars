@@ -1,0 +1,14 @@
+ITN grammars in share/orukeet/itn (en, es, fr, de) are the Sparrowhawk grammars NVIDIA publishes
+as itn_configs.tar.bz2 with the NeMo-Speech.cpp v0.3.0 GitHub release (sha256
+880c9365d1d52c17450bd930950b0e58eca294421b7be62eb71666fb21b8997f), unmodified. The archive's BUILD file
+carries this notice:
+
+"""
+Copyright (c) 2021, NVIDIA CORPORATION.  All rights reserved.
+NVIDIA CORPORATION and its licensors retain all intellectual property
+and proprietary rights in and to this software, related documentation
+and any modifications thereto.  Any use, reproduction, disclosure or
+distribution of this software and related documentation without an express
+license agreement from NVIDIA CORPORATION is strictly prohibited.
+"""
+

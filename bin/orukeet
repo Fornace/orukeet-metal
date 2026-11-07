@@ -1,0 +1,97 @@
+#!/bin/zsh
+# orukeet: Orukeet speech recognition on Apple Silicon, NeMo-Speech.cpp on Metal.
+# A front end over bin/nemo-speech that brings the Orukeet ASR model and its
+# companions (Nemotron-3 diarizer, Silero VAD, ITN grammars) as defaults.
+# Assets resolve next to the executable; ORUKEET_* variables override them.
+emulate -L zsh
+set -eu
+root=${0:A:h:h}
+ns=$root/bin/nemo-speech
+asr=${ORUKEET_MODEL:-$root/models/orukeet-v0.1.0-q8.gguf}
+diar=${ORUKEET_DIAR_MODEL:-$root/models/Nemotron-3-Diarization.q8_0.gguf}
+vad=${ORUKEET_VAD_MODEL:-$root/models/silero-v6.2.0.gguf}
+itn=${ORUKEET_ITN_DIR:-$root/share/orukeet/itn}
+
+usage() {
+  cat <<EOF
+orukeet: Orukeet speech recognition (25 European languages) with NeMo-Speech.cpp on Metal
+
+  orukeet transcribe IN.wav|DIR [-f text|json|srt|vtt] [-o OUT | --output-dir DIR] [options]
+  orukeet transcribe IN.wav --diarize -f json      words tagged with speakers
+  orukeet transcribe IN.wav --vad                  Silero VAD masks silence before the encoder
+  orukeet transcribe IN.wav --itn -l en            inverse text normalization (en, es, fr, de)
+  orukeet stream IN.wav [-f json]                  streamed in 160 ms chunks, finals at pauses
+  orukeet live [--diarize]                         default microphone until Ctrl-C
+  orukeet diarize IN.wav|DIR [--format text|json|rttm]
+  orukeet serve [--port 8080]                      HTTP API, realtime WebSocket and playground
+  orukeet bench IN.wav|DIR [-c 1,2,4]              throughput and latency
+  orukeet help COMMAND                             every option of a nemo-speech command
+
+Any other command passes through to nemo-speech ($ns).
+Models: $root/models (ORUKEET_MODEL, ORUKEET_DIAR_MODEL, ORUKEET_VAD_MODEL, ORUKEET_ITN_DIR).
+EOF
+}
+
+# given OPT ARGS...: OPT (or OPT=value) appears in ARGS
+given() {
+  local opt=$1 a; shift
+  for a in "$@"; do [[ $a == $opt || $a == $opt=* ]] && return 0; done
+  return 1
+}
+
+# Expand the shorthand flags into nemo-speech options; result in $reply.
+companions() {
+  reply=()
+  local a
+  for a in "$@"; do
+    case $a in
+      --diarize) given --diar-model "$@" && reply+=(--diarize) || reply+=(--diar-model $diar) ;;
+      --vad) reply+=(--vad-model $vad --vad-masking) ;;
+      --itn) reply+=(--itn-model-dir $itn) ;;
+      *) reply+=("$a") ;;
+    esac
+  done
+}
+
+cmd=${1:-help}
+(( $# )) && shift
+case $cmd in
+  transcribe|stream|live)
+    companions "$@"; args=("${reply[@]}")
+    given -m "${args[@]}" || given --model "${args[@]}" || args=(--model $asr "${args[@]}")
+    case $cmd in
+      stream) args+=(--stream); given --endpointing "${args[@]}" || args+=(--endpointing) ;;
+      live) args=(--live "${args[@]}") ;;
+    esac
+    exec $ns transcribe "${args[@]}" ;;
+  diarize)
+    args=("$@")
+    given -m "${args[@]}" || given --model "${args[@]}" || args=(--model $diar "${args[@]}")
+    exec $ns diarize "${args[@]}" ;;
+  serve)
+    companions "$@"; args=("${reply[@]}")
+    given --asr-model "${args[@]}" || args+=(--asr-model $asr)
+    given --diar-model "${args[@]}" || args+=(--diar-model $diar)
+    given --vad-model "${args[@]}" || args+=(--vad-model $vad)
+    given --itn-model-dir "${args[@]}" || args+=(--itn-model-dir $itn)
+    exec $ns serve "${args[@]}" ;;
+  bench)
+    task=asr
+    [[ ${1:-} == (asr|diarize|tts|translate) ]] && { task=$1; shift }
+    args=("$@")
+    if ! given -m "${args[@]}" && ! given --model "${args[@]}"; then
+      case $task in
+        asr) args+=(--model $asr) ;;
+        diarize) args+=(--model $diar) ;;
+      esac
+    fi
+    exec $ns bench $task "${args[@]}" ;;
+  help|-h|--help)
+    if (( $# )); then exec $ns help "$@"; fi
+    usage ;;
+  version|--version)
+    print "orukeet ${asr:t}"
+    exec $ns --version ;;
+  *)
+    exec $ns $cmd "$@" ;;
+esac

@@ -1,0 +1,589 @@
+Subject: asr: streaming and VAD for offline-only transducers (RedecodeStreamRunner)
+
+NeMo-Speech.cpp rejects StreamingRecognize for transducers without a cache-aware
+encoder (Parakeet TDT v3 and fine-tunes such as Orukeet), so --stream, --live,
+the realtime WebSocket and the C ABI streaming calls fail for them, and the
+Silero VAD is wired only into the cache-aware and CTC streaming runners.
+
+RedecodeStreamRunner re-decodes a window with the offline encoder every
+redecode_interval seconds (0.48) over up to redecode_max_utterance seconds (20)
+plus redecode_left_context seconds (8) of context whose words are dropped. A word
+is committed when two consecutive decodes agree on its text and it ends at least
+0.6 s before the window edge (local agreement); finals carry committed words at the
+endpointing silence (decoder words, or the VAD timeline with --vad-based-eou), on
+force_eou, and when the window is full. With --vad-masking, the samples under mel
+frames the VadMasker rejects are zeroed before each decode, here and in
+OfflineRunner (log-mel of zeroed audio is the log guard, the masker's fill value).
+Against NeMo-Speech.cpp v0.3.0 (20999cc9).
+
+diff --git a/src/asr/recognizer.cpp b/src/asr/recognizer.cpp
+index e5f7e43..039ca6f 100644
+--- a/src/asr/recognizer.cpp
++++ b/src/asr/recognizer.cpp
+@@ -275,6 +275,15 @@ Recognizer::log_execution_status(bool streaming) const {
+                 cfg_.streaming.ctc_right_padding, window);
+             return;
+         }
++        if (!static_cast<const RnntModel*>(model_.get())->supports_cache_streaming()) {
++            std::fprintf(
++                stderr,
++                "[asr] mode=streaming head=%s re-decode every %.2fs window<=%.0fs "
++                "left-context=%.0fs commit=local-agreement\n",
++                head_name(head), cfg_.streaming.redecode_interval,
++                cfg_.streaming.redecode_max_utterance, cfg_.streaming.redecode_left_context);
++            return;
++        }
+         const EncoderConfig enc =
+             make_cache_aware_config(model_->encoder_config(), cfg_.streaming.rnnt_right_context);
+         const int center = enc.cache_chunk_frames - enc.cache_right_ctx;
+@@ -335,8 +344,7 @@ Recognizer::make_runner() const {
+     if (model_->head_kind() != HeadKind::Ctc) {
+         auto* transducer = static_cast<RnntModel*>(model_.get());
+         if (!transducer->supports_cache_streaming())
+-            throw std::runtime_error(
+-                "this transducer encoder is offline-only and cannot serve StreamingRecognize");
++            return std::make_unique<RedecodeStreamRunner>(transducer, cfg_, vad_model_);
+         return std::make_unique<CacheStreamRunner>(transducer, cfg_, vad_model_);
+     }
+     return std::make_unique<BufferedStreamRunner>(
+@@ -801,7 +809,10 @@ Recognizer::recognize(
+     } else {
+         // Past the positional-encoding limit OfflineRunner splits the audio at
+         // quiet points and decodes segment by segment.
+-        runner = std::make_unique<OfflineRunner>(model_.get(), cfg_, flashlight_resources_);
++        auto offline = std::make_unique<OfflineRunner>(model_.get(), cfg_, flashlight_resources_);
++        if (vad_model_ && cfg_.vad.masker.mask_enable)
++            offline->enable_vad_masking(vad_model_, cfg_.vad.masker);
++        runner = std::move(offline);
+     }
+     log_execution_status(use_streaming);
+     if (model_->has_prompt())
+@@ -815,8 +826,8 @@ Recognizer::recognize(
+ 
+ bool
+ Recognizer::supports_streaming() const {
+-    return !offline_backend_ && (model_->head_kind() == HeadKind::Ctc ||
+-                                 static_cast<RnntModel*>(model_.get())->supports_cache_streaming());
++    // Offline-only transducers stream through RedecodeStreamRunner.
++    return !offline_backend_;
+ }
+ 
+ bool
+diff --git a/src/asr/runner.cpp b/src/asr/runner.cpp
+index 2fd732b..54dbc2b 100644
+--- a/src/asr/runner.cpp
++++ b/src/asr/runner.cpp
+@@ -702,6 +702,13 @@ OfflineRunner::feed_audio(const float* samples, size_t n_samples) {
+     audio_.insert(audio_.end(), samples, samples + n_samples);
+ }
+ 
++void
++OfflineRunner::enable_vad_masking(std::shared_ptr<SileroVadModel> vad_model, const VadMaskerCfg& cfg) {
++    vad_ = std::make_unique<SileroVad>(std::move(vad_model));
++    vad_->set_binarizer(cfg.onset, cfg.offset, model_->fe().hop_length());
++    vad_masker_ = std::make_unique<VadMasker>(vad_.get(), 1, cfg);
++}
++
+ StreamingUpdate
+ OfflineRunner::finalize() {
+     if (finalized_)
+@@ -714,6 +721,12 @@ OfflineRunner::finalize() {
+     if (audio_.empty())
+         return update;
+     const size_t real_samples = audio_.size();
++    if (vad_masker_) {
++        vad_->reset();
++        vad_->observe_audio(audio_.data(), real_samples);
++        vad_->flush_timeline();
++        zero_masked_samples(*vad_masker_, model_->fe().hop_length(), audio_.data(), real_samples, 0);
++    }
+     pad_audio_to_bucket_();
+ 
+     // Audio past the positional-encoding budget is split at quiet points and
+@@ -814,6 +827,353 @@ OfflineRunner::reset() {
+         ctc_decoder_->reset();
+ }
+ 
++namespace {
++// Word identity for de-duplication at the commit point: case and ASCII
++// punctuation do not count.
++std::string
++agreement_key(const std::string& word) {
++    std::string key;
++    key.reserve(word.size());
++    for (unsigned char c : word) {
++        if (c < 0x80 && (std::ispunct(c) || std::isspace(c)) && c != '\'')
++            continue;
++        key.push_back(static_cast<char>(c < 0x80 ? std::tolower(c) : c));
++    }
++    return key;
++}
++}  // namespace
++
++void
++zero_masked_samples(VadMasker& masker, int hop, float* x, size_t n, int64_t first_sample) {
++    // Zero the samples under mel frames the VAD masker rejects. The log-mel of
++    // zeroed audio is the extractor's log guard, ln(2^-24) = -16.635, the
++    // masker's fill value, so this is VAD feature masking applied to audio.
++    if (n == 0)
++        return;
++    const int64_t g0 = first_sample / hop;
++    const int64_t g1 = (first_sample + static_cast<int64_t>(n)) / hop + 1;
++    std::vector<float> marks(static_cast<size_t>(g1 - g0), 1.0f);
++    masker.apply(marks.data(), static_cast<int>(marks.size()), g0);
++    const int64_t end = first_sample + static_cast<int64_t>(n);
++    for (int64_t g = g0; g < g1; ++g) {
++        if (marks[static_cast<size_t>(g - g0)] == 1.0f)
++            continue;
++        const int64_t a = std::max<int64_t>(first_sample, g * hop - hop / 2);
++        const int64_t b = std::min<int64_t>(end, g * hop + hop - hop / 2);
++        if (a < b)
++            std::fill(x + (a - first_sample), x + (b - first_sample), 0.0f);
++    }
++}
++
++RedecodeStreamRunner::RedecodeStreamRunner(
++    RnntModel* model, const RecognizerConfig& cfg, std::shared_ptr<SileroVadModel> vad_model)
++    : model_(model), decoder_cfg_(cfg.decoder), eou_cfg_(cfg.endpointing) {
++    if (!model_)
++        throw std::invalid_argument("RedecodeStreamRunner: null model");
++    const bool mask = cfg.vad.masker.mask_enable;
++    if (vad_model && (mask || (eou_cfg_.enable && eou_cfg_.vad_based))) {
++        vad_ = std::make_unique<SileroVad>(std::move(vad_model));
++        vad_->set_binarizer(cfg.vad.masker.onset, cfg.vad.masker.offset, model_->fe().hop_length());
++        if (mask)
++            vad_masker_ = std::make_unique<VadMasker>(vad_.get(), 1, cfg.vad.masker);
++    }
++    const int sr = model_->sample_rate();
++    frame_samples_ = static_cast<size_t>(model_->subsampling_factor()) *
++                     static_cast<size_t>(model_->fe().hop_length());
++    const auto to_frames = [&](float sec) {
++        const size_t n = static_cast<size_t>(std::max(0.0f, sec) * static_cast<float>(sr));
++        return n / frame_samples_ * frame_samples_;
++    };
++    step_samples_ = std::max(frame_samples_, to_frames(cfg.streaming.redecode_interval));
++    max_samples_ = to_frames(std::max(4.0f, cfg.streaming.redecode_max_utterance));
++    context_samples_ = to_frames(cfg.streaming.redecode_left_context);
++    // One encoder pass holds context + window inside the offline
++    // positional-encoding budget; shrink the window first, then the context.
++    while (max_samples_ > 4 * static_cast<size_t>(sr) &&
++           exceeds_offline_position_limit(*model_, context_samples_ + max_samples_, sr))
++        max_samples_ -= frame_samples_;
++    while (context_samples_ > 0 &&
++           exceeds_offline_position_limit(*model_, context_samples_ + max_samples_, sr))
++        context_samples_ -= frame_samples_;
++    segment_samples_ = context_samples_ + max_samples_;
++}
++
++void
++RedecodeStreamRunner::feed_audio(const float* samples, size_t n_samples) {
++    if (finalized_)
++        throw std::runtime_error("RedecodeStreamRunner: feed_audio after finalize");
++    buf_.insert(buf_.end(), samples, samples + n_samples);
++    if (vad_)
++        vad_->observe_audio(samples, n_samples);
++}
++
++RedecodeStreamRunner::Words
++RedecodeStreamRunner::decode_(size_t n, float& confidence) {
++    Words out;
++    confidence = 1.0f;
++    if (n <= win_)
++        return out;
++    auto decoder = model_->make_transducer_decoder(decoder_cfg_);
++    decoder->set_request_options(opts_);
++    decoder->set_compute_timestamps(true);  // agreement and endpointing read word times
++    // More than one encoder pass only when finalize() meets a burst of audio:
++    // segments run through one decoder, as in OfflineRunner.
++    int64_t frame_offset = base_frame_;
++    int64_t frame_limit = base_frame_;
++    std::vector<int> tokens;
++    const float* audio = buf_.data();
++    if (vad_masker_) {
++        masked_.assign(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(n));
++        zero_masked_samples(
++            *vad_masker_, model_->fe().hop_length(), masked_.data(), n,
++            base_frame_ * static_cast<int64_t>(frame_samples_));
++        audio = masked_.data();
++    }
++    for (size_t off = 0; off < n;) {
++        const size_t len = std::min(segment_samples_, n - off);
++        std::vector<float> enc;
++        int T = 0;
++        model_->infer_offline(audio + off, len, enc, T, prompt_index_);
++        auto seg = decoder->step(enc.data(), model_->rnnt_config().joint_dim, T, frame_offset);
++        tokens.insert(tokens.end(), seg.begin(), seg.end());
++        const auto mel = static_cast<int64_t>(len) / model_->fe().hop_length();
++        frame_limit = frame_offset +
++                      real_encoder_frames(std::max<int64_t>(1, mel), model_->subsampling_factor());
++        frame_offset += T;
++        off += len;
++    }
++    decoder->finalize();
++    std::string text = decoder->final_transcript();
++    if (text.empty())
++        text = detokenize_sentencepiece(tokens, decoder->vocab());
++    for (auto& code : extract_lang_tags(text))
++        if (std::find(detected_languages_.begin(), detected_languages_.end(), code) ==
++            detected_languages_.end())
++            detected_languages_.push_back(std::move(code));
++    Words words = decoder->word_timings();
++    bound_word_frames(words, frame_limit);
++    confidence = decoder->confidence();
++    // Words that start after the commit point (one frame of onset tolerance)...
++    const int64_t from = std::max(commit_end_, frame_at_(win_)) - 1;
++    for (auto& w : words) {
++        if (w.start_frame < from || w.word.empty() || (w.word[0] == '<' && w.word.back() == '>'))
++            continue;
++        out.push_back(std::move(w));
++    }
++    // ...without a re-decoded copy of the last committed words: drop the
++    // longest prefix of up to four words that repeats them near the commit point.
++    const auto near = static_cast<int64_t>(1000.0 / model_->ms_per_enc_frame());
++    for (size_t m = std::min<size_t>({out.size(), recent_.size(), 4}); m > 0; --m) {
++        if (out[m - 1].start_frame > commit_end_ + near)
++            continue;
++        bool repeat = true;
++        for (size_t i = 0; i < m && repeat; ++i)
++            repeat = agreement_key(out[i].word) == agreement_key(recent_[recent_.size() - m + i].word);
++        if (repeat) {
++            out.erase(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(m));
++            break;
++        }
++    }
++    return out;
++}
++
++StreamingUpdate
++RedecodeStreamRunner::update_(
++    const Words& words, bool is_final, size_t decoded, float confidence) const {
++    StreamingUpdate u;
++    u.is_final = is_final;
++    u.audio_processed_sec = static_cast<float>(
++        (static_cast<double>(base_frame_) * static_cast<double>(frame_samples_) +
++         static_cast<double>(decoded)) /
++        static_cast<double>(model_->sample_rate()));
++    u.confidence = confidence;
++    u.words = words;
++    for (const auto& w : words)
++        u.transcript_so_far += (u.transcript_so_far.empty() ? "" : " ") + w.word;
++    return u;
++}
++
++void
++RedecodeStreamRunner::remember_(Words::const_iterator first, Words::const_iterator last) {
++    recent_.insert(recent_.end(), first, last);
++    if (recent_.size() > 4)
++        recent_.erase(recent_.begin(), recent_.end() - 4);
++}
++
++size_t
++RedecodeStreamRunner::quietest_(size_t begin, size_t end) const {
++    // Centre of the quietest 100 ms window in [begin, end), on a frame boundary.
++    const size_t win = static_cast<size_t>(model_->sample_rate()) / 10;
++    end = std::min(end, buf_.size());
++    if (end < begin + win)
++        return begin / frame_samples_ * frame_samples_;
++    size_t best = begin;
++    double best_energy = std::numeric_limits<double>::max();
++    for (size_t off = begin; off + win <= end; off += win / 2) {
++        double e = 0.0;
++        for (size_t i = off; i < off + win; ++i) e += static_cast<double>(buf_[i]) * buf_[i];
++        if (e < best_energy) {
++            best_energy = e;
++            best = off + win / 2;
++        }
++    }
++    return best / frame_samples_ * frame_samples_;
++}
++
++void
++RedecodeStreamRunner::move_window_(size_t at) {
++    win_ = std::max(win_, std::min(at, buf_.size()) / frame_samples_ * frame_samples_);
++    commit_end_ = std::max(commit_end_, frame_at_(win_));
++    if (win_ <= context_samples_)
++        return;
++    const size_t drop = (win_ - context_samples_) / frame_samples_ * frame_samples_;
++    buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(drop));
++    base_frame_ += static_cast<int64_t>(drop / frame_samples_);
++    win_ -= drop;
++    decoded_ = decoded_ > drop ? decoded_ - drop : 0;
++    if (vad_) {
++        const int64_t first_mel = base_frame_ * static_cast<int64_t>(frame_samples_) / vad_->hop_length();
++        vad_->discard_timeline_before(first_mel - (vad_masker_ ? vad_masker_->max_scan() : 0));
++    }
++}
++
++StreamingUpdate
++RedecodeStreamRunner::step() {
++    if (finalized_)
++        return {};
++    const bool forced = force_eou_;
++    if (!forced && buf_.size() < std::max(decoded_, win_) + step_samples_)
++        return {};  // not enough new audio: next() reports no progress
++    force_eou_ = false;
++    const size_t n = std::min(buf_.size(), win_ + max_samples_);
++    float confidence = 1.0f;
++    Words hyp = decode_(n, confidence);
++    decoded_ = n;
++
++    if (forced) {
++        Words all = std::move(committed_);
++        all.insert(all.end(), hyp.begin(), hyp.end());
++        committed_.clear();
++        tentative_.clear();
++        if (!all.empty())
++            commit_end_ = all.back().end_frame;
++        auto u = update_(all, true, n, confidence);
++        move_window_(n);
++        return u;
++    }
++
++    const double ms_per_frame = model_->ms_per_enc_frame();
++    const int64_t end_frame = frame_at_(n);
++    // Local agreement: commit the prefix this decode shares with the last one.
++    // Exact text: a word whose punctuation or case still changes is not stable.
++    // Words ending in the last 0.6 s are held back: the window edge makes the
++    // model close sentences that continue.
++    const int64_t hold = end_frame - static_cast<int64_t>(600.0 / ms_per_frame);
++    size_t k = 0;
++    while (k < hyp.size() && k < tentative_.size() && hyp[k].end_frame <= hold &&
++           hyp[k].word == tentative_[k].word &&
++           std::llabs(hyp[k].start_frame - tentative_[k].start_frame) <= 4)
++        ++k;
++    if (k > 0) {
++        committed_.insert(committed_.end(), hyp.begin(), hyp.begin() + static_cast<std::ptrdiff_t>(k));
++        commit_end_ = committed_.back().end_frame;
++        remember_(hyp.begin(), hyp.begin() + static_cast<std::ptrdiff_t>(k));
++    }
++    tentative_.assign(hyp.begin() + static_cast<std::ptrdiff_t>(k), hyp.end());
++
++    const size_t sr = static_cast<size_t>(model_->sample_rate());
++
++    // Endpoint: everything heard is committed and silence has followed it.
++    if (eou_cfg_.enable && !committed_.empty() && tentative_.empty()) {
++        const float eou_ms = opts_.stop_history_eou_ms > 0.0f ? opts_.stop_history_eou_ms
++                                                              : eou_cfg_.stop_history_eou_ms;
++        double silence_ms = static_cast<double>(end_frame - commit_end_) * ms_per_frame;
++        if (vad_ && eou_cfg_.vad_based) {
++            // Silence on the VAD timeline: mel frames since the last speech frame.
++            const int64_t now_mel =
++                (base_frame_ * static_cast<int64_t>(frame_samples_) + static_cast<int64_t>(n)) /
++                vad_->hop_length();
++            silence_ms = static_cast<double>(now_mel - vad_->last_speech_frame()) *
++                         vad_->hop_length() * 1000.0 / static_cast<double>(sr);
++        }
++        if (silence_ms >= eou_ms) {
++            auto u = update_(committed_, true, n, confidence);
++            committed_.clear();
++            move_window_(quietest_(offset_of_(commit_end_), n));
++            return u;
++        }
++    }
++
++    if (n >= win_ + max_samples_) {
++        // Window full: move its start to a pause after the committed words and
++        // send them as a final. Words that never agree are committed when they
++        // end before the last 3 s, so the window always advances.
++        const int64_t tail = end_frame - static_cast<int64_t>(3000.0 / ms_per_frame);
++        size_t j = 0;
++        while (j < tentative_.size() && tentative_[j].end_frame <= tail) ++j;
++        if (j > 0) {
++            committed_.insert(committed_.end(), tentative_.begin(), tentative_.begin() + static_cast<std::ptrdiff_t>(j));
++            remember_(tentative_.begin(), tentative_.begin() + static_cast<std::ptrdiff_t>(j));
++            tentative_.erase(tentative_.begin(), tentative_.begin() + static_cast<std::ptrdiff_t>(j));
++            commit_end_ = committed_.back().end_frame;
++        }
++        if (committed_.empty()) {
++            move_window_(n - std::min(n - win_, 4 * sr));  // nothing recognised: keep 4 s open
++            return {};
++        }
++        const size_t to = tentative_.empty() ? n : offset_of_(tentative_.front().start_frame);
++        auto u = update_(committed_, true, n, confidence);
++        committed_.clear();
++        move_window_(quietest_(offset_of_(commit_end_), std::max(to, offset_of_(commit_end_))));
++        return u;
++    }
++
++    if (committed_.empty() && tentative_.empty()) {
++        // Nothing recognised yet: the window starts at most 4 s back; older
++        // audio stays as left context.
++        if (n > win_ + 4 * sr + step_samples_)
++            move_window_(n - 4 * sr);
++        return {};
++    }
++    Words shown = committed_;
++    shown.insert(shown.end(), tentative_.begin(), tentative_.end());
++    return update_(shown, false, n, confidence);
++}
++
++StreamingUpdate
++RedecodeStreamRunner::finalize() {
++    if (finalized_)
++        throw std::runtime_error("RedecodeStreamRunner: finalize called twice");
++    finalized_ = true;
++    const size_t n = buf_.size();
++    if (vad_)
++        vad_->flush_timeline();
++    float confidence = 1.0f;
++    Words all = std::move(committed_);
++    Words hyp = decode_(n, confidence);
++    all.insert(all.end(), hyp.begin(), hyp.end());
++    committed_.clear();
++    tentative_.clear();
++    return update_(all, true, n, confidence);
++}
++
++void
++RedecodeStreamRunner::reset() {
++    buf_.clear();
++    base_frame_ = 0;
++    win_ = 0;
++    decoded_ = 0;
++    commit_end_ = 0;
++    committed_.clear();
++    tentative_.clear();
++    recent_.clear();
++    force_eou_ = false;
++    finalized_ = false;
++    detected_languages_.clear();
++    if (vad_)
++        vad_->reset();
++}
++
+ CacheStreamRunner::CacheStreamRunner(
+     RnntModel* model, const RecognizerConfig& cfg, std::shared_ptr<SileroVadModel> vad_model)
+     : model_(model) {
+diff --git a/src/asr/runner.h b/src/asr/runner.h
+index 8a12a99..8b8e84f 100644
+--- a/src/asr/runner.h
++++ b/src/asr/runner.h
+@@ -24,6 +24,10 @@ struct RecognizerConfig;
+ // Defined in flashlight_decoder.h; non-flashlight builds hold it null.
+ struct FlashlightResources;
+ 
++// Zero the samples (first one at global sample `first_sample`) under the mel
++// frames `masker` rejects: VAD feature masking applied to audio.
++void zero_masked_samples(VadMasker& masker, int hop, float* x, size_t n, int64_t first_sample);
++
+ // Runtime latency/throughput policy, independent of model identity.
+ struct StreamingConfig {
+     float chunk_size = 0.16f;         // seconds (CTC buffered window)
+@@ -32,7 +36,22 @@ struct StreamingConfig {
+     // A trained cache-aware right-context mode in encoder frames. -1 uses the
+     // value stored in the model.
+     int rnnt_right_context = 1;
++    // Offline-only transducers (RedecodeStreamRunner): re-decode cadence, the
++    // longest window before it moves past committed words, and the left context decoded
++    // with each utterance (seconds).
++    float redecode_interval = 0.48f;
++    float redecode_max_utterance = 20.0f;
++    float redecode_left_context = 8.0f;
+     void Register(common::ParameterParser& p) {
++        p.Register(
++            "redecode_interval", &redecode_interval,
++            "Offline-only transducer streaming: re-decode every N s of new audio");
++        p.Register(
++            "redecode_max_utterance", &redecode_max_utterance,
++            "Offline-only transducer streaming: longest re-decoded window (s)");
++        p.Register(
++            "redecode_left_context", &redecode_left_context,
++            "Offline-only transducer streaming: audio before the window decoded with it (s)");
+         p.Register("chunk_size", &chunk_size, "CTC buffered chunk size (s)", {"--chunk-sec"});
+         p.Register(
+             "ctc_left_padding", &ctc_left_padding, "CTC left context padding (s)",
+@@ -226,6 +245,8 @@ class OfflineRunner final : public AsrRunner {
+     std::vector<std::string> detected_languages() const override { return detected_languages_; }
+     void set_request_options(const AsrRequestOptions& opts) override { opts_ = opts; }
+     void force_eou() override {}
++    // Mask silence found by the VAD before decoding (--vad-model with --vad-masking).
++    void enable_vad_masking(std::shared_ptr<SileroVadModel> vad_model, const VadMaskerCfg& cfg);
+ 
+    private:
+     void pad_audio_to_bucket_();
+@@ -242,10 +263,85 @@ class OfflineRunner final : public AsrRunner {
+     size_t bucket_samples_ = 0;  // BatchingConfig::offline_bucket_ms in samples; 0 = off
+     bool finalized_ = false;
+     std::vector<std::string> detected_languages_;
++    std::unique_ptr<SileroVad> vad_;
++    std::unique_ptr<VadMasker> vad_masker_;
+ };
+ 
+ bool exceeds_offline_position_limit(const AsrModel& model, size_t n_samples, int input_sample_rate);
+ 
++// Streaming for offline-only transducers (Parakeet TDT and its fine-tunes, such
++// as Orukeet), which have no cache-aware encoder. Every step with at least
++// StreamingConfig::redecode_interval seconds of new audio re-decodes a window
++// with the full-context offline encoder. A word is committed once two
++// consecutive decodes agree on it (local agreement), so a single unstable
++// decode of a truncated window cannot drop or rewrite text; interim results
++// show the committed words plus the latest uncommitted tail. Up to
++// redecode_left_context seconds before the window are decoded with it as
++// context and their words ignored: multilingual models without a language
++// prompt hold the language better with context. A final carries the committed
++// words: after the endpointing silence (endpointing enabled), on force_eou(),
++// and when the window reaches redecode_max_utterance seconds, where it moves
++// to a pause after the committed words. Word times stay on the global clock.
++// With a VAD model, silence is masked before each decode (--vad-masking) and
++// endpointing can follow the VAD timeline (--vad-based-eou).
++class RedecodeStreamRunner final : public AsrRunner {
++   public:
++    RedecodeStreamRunner(
++        RnntModel* model, const RecognizerConfig& cfg,
++        std::shared_ptr<SileroVadModel> vad_model = nullptr);
++
++    void feed_audio(const float* samples, size_t n_samples) override;
++    StreamingUpdate step() override;
++    StreamingUpdate finalize() override;
++    void reset() override;
++    void set_prompt_index(int prompt_index) override { prompt_index_ = prompt_index; }
++    std::vector<std::string> detected_languages() const override { return detected_languages_; }
++    void set_request_options(const AsrRequestOptions& opts) override { opts_ = opts; }
++    void force_eou() override { force_eou_ = true; }
++
++   private:
++    using Words = std::vector<WordTiming>;
++    // Decode buf_[0, n) (left context + window); return the words that start
++    // after the commit point, without a repeat of the last committed word.
++    Words decode_(size_t n, float& confidence);
++    StreamingUpdate update_(const Words& words, bool is_final, size_t decoded, float confidence) const;
++    // Move the window start to `at` (buf_ offset) and trim context beyond the budget.
++    void move_window_(size_t at);
++    size_t quietest_(size_t begin, size_t end) const;
++    void remember_(Words::const_iterator first, Words::const_iterator last);
++    int64_t frame_at_(size_t offset) const {
++        return base_frame_ + static_cast<int64_t>(offset / frame_samples_);
++    }
++    size_t offset_of_(int64_t frame) const {
++        return static_cast<size_t>(std::max<int64_t>(0, frame - base_frame_)) * frame_samples_;
++    }
++
++    RnntModel* model_;
++    DecoderConfig decoder_cfg_;
++    VadEndpointerCfg eou_cfg_;
++    AsrRequestOptions opts_;
++    std::vector<float> buf_;     // [left context | window | not yet decoded]
++    size_t frame_samples_ = 1;   // samples per encoder frame
++    int64_t base_frame_ = 0;     // global encoder frame of buf_[0]
++    size_t win_ = 0;             // buf_ offset of the window start
++    size_t decoded_ = 0;         // buf_ samples covered by the last decode
++    size_t step_samples_ = 0;
++    size_t max_samples_ = 0;     // longest window
++    size_t context_samples_ = 0; // left context kept before the window
++    size_t segment_samples_ = 0; // longest single encoder pass
++    int64_t commit_end_ = 0;     // global frame where uncommitted words may start
++    Words committed_;            // committed, not yet sent in a final
++    Words tentative_;            // last decode's words after the commit point
++    Words recent_;               // last committed words, kept across finals
++    int prompt_index_ = -1;
++    bool force_eou_ = false;
++    bool finalized_ = false;
++    std::vector<std::string> detected_languages_;
++    std::unique_ptr<SileroVad> vad_;        // speech timeline over every sample fed
++    std::unique_ptr<VadMasker> vad_masker_; // one mark per mel frame (zero_masked_samples)
++    std::vector<float> masked_;             // decode copy with masked silence zeroed
++};
++
+ // Drives first/steady-state encoder shapes (each producing chunk_enc_frames)
+ // with per-layer K/V/conv caches threaded across chunks in a
+ // device-resident indexed cache row. Audio is buffered until at least one chunk's
