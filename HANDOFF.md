@@ -107,4 +107,8 @@ See the log below; update it at each milestone.
 
 ## Log
 
-- 2026-11-08 v1 release `orukeet-20261108`: build and feature run above.
+- 2026-11-08 v1 release `orukeet-20261108` from b895eed: 79 objects, 864 MB on R2 `fornace-models/orukeet-20261108/`
+  (public `https://pub-06296f388be24ad49bd4b3555598523b.r2.dev/orukeet-20261108/release.json`); registered in mac-models
+  0f1478f (`./install.sh orukeet`, 42 s, BLAKE3-verified); the installed copy gives the same 40/40 parity and 203x,
+  and diarization identical to NVIDIA's release. r2.dev answers 403 to Python's default `Python-urllib` user agent:
+  `tools/publish.sh` sends one.

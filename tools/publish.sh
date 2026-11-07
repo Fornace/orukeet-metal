@@ -15,11 +15,12 @@ import json, sys, urllib.request
 rel = json.load(open(sys.argv[1] + "/release.json"))
 bad = 0
 for f in rel["files"] + [{"path": "release.json", "url": rel["files"][0]["url"].rsplit("/" + rel["files"][0]["path"], 1)[0] + "/release.json"}]:
-    req = urllib.request.Request(f["url"], method="HEAD")
+    req = urllib.request.Request(f["url"], method="HEAD", headers={"User-Agent": "curl/8"})  # r2.dev refuses Python-urllib
     n = int(urllib.request.urlopen(req).headers["Content-Length"])
     ok = n == f.get("bytes", n)
     bad += not ok
     if not ok: print("MISMATCH", f["path"])
-print(f"checked {len(rel[\"files\"]) + 1} public URLs, {bad} size mismatches")
+n = len(rel["files"]) + 1
+print(f"checked {n} public URLs, {bad} size mismatches")
 sys.exit(bad > 0)
 ' $ST

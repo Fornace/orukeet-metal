@@ -24,6 +24,6 @@ first; engineering log, measurements and rejected designs: `HANDOFF.md`.
 | Release staging copy | `~/works/artifacts/fornace-audio-releases/orukeet-20261108` |
 | Upstream sources | `~/works/reference/NeMo-Speech.cpp`, `~/works/reference/orukeet` (Oruk-AI, read-only) |
 | Orukeet's own runtime (parity reference) | `~/Models/orukeet/runtime-metal-998c3376955a`, model `~/Models/orukeet/models/orukeet-v0.1.0-q8.gguf` |
-| Scratch (measurements, test inputs) | `~/works/scratch/orukeet-metal/` |
+| Measurement receipts (bench JSON, feature run outputs, logs, port scripts) | `~/works/artifacts/orukeet-metal/measurements-20261108` |
 | Team skill | `fornace-speech` |
 | Family | `~/works/repos/melband-metal`, `~/works/repos/reuse-metal` |
