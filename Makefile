@@ -1,7 +1,7 @@
 STORE    ?= orukeet-$(shell date +%Y%m%d)
 STAGE    ?= $(HOME)/works/artifacts/fornace-audio-releases/$(STORE)
-ASR      ?= $(HOME)/Models/orukeet/models/orukeet-v0.1.0-q8.gguf
-DIAR     ?= $(HOME)/Models/nemotron-3-diarization/Nemotron-3-Diarization.q8_0.gguf
+ASR      ?= $(HOME)/Models/orukeet-current/models/orukeet-v0.1.0-q8.gguf
+DIAR     ?= $(HOME)/Models/orukeet-current/models/Nemotron-3-Diarization.q8_0.gguf
 VAD      ?= build/models/silero-v6.2.0.gguf
 ITN      ?= build/itn/itn_configs
 LICENSES ?= licenses

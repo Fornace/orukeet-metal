@@ -5,9 +5,9 @@ first; engineering log, measurements and rejected designs: `HANDOFF.md`.
 
 - Build: `make` (`tools/build.sh`: pinned sources from `sources.lock.json`, the three patches in `patches/`, static
   SentencePiece and ITN through upstream's scripts, `metal-server` preset). Release: `make stage`, then `make publish`.
-- Parity before a patch change lands: `tools/asr_bench.c` built against the new `lib/` and against Orukeet's runtime
-  (`~/Models/orukeet/runtime-metal-998c3376955a`) on the 40 dev clips (`tools/prep16k.py`), then `tools/parity.py`:
-  transcripts and word times identical 40/40. Ops: `test-backend-ops -b MTL0` for SHORT_CONV_FUSION,
+- Parity before a patch change lands: `tools/asr_bench.c` built against the new `lib/` on the 40 dev clips
+  (`tools/prep16k.py`), then `tools/parity.py` against Orukeet's own runtime output saved in the measurement receipts
+  (`results/dev_oruk.json`): transcripts and word times identical 40/40. Ops: `test-backend-ops -b MTL0` for SHORT_CONV_FUSION,
   LSTM_GATES_FUSION, IM2COL, CPY, MUL_MAT (all pass).
 - Features end to end: `tools/features.sh ROOT OUT ...` against an installed tree.
 - Benchmarks under `fornace-gpu-lock run`, interleaved with the reference runtimes.
@@ -23,7 +23,7 @@ first; engineering log, measurements and rejected designs: `HANDOFF.md`.
 | Local install | `~/Models/orukeet-current` via `~/works/repos/mac-models/install.sh orukeet` |
 | Release staging copy | `~/works/artifacts/fornace-audio-releases/orukeet-20261108` |
 | Upstream sources | `~/works/reference/NeMo-Speech.cpp`, `~/works/reference/orukeet` (Oruk-AI, read-only) |
-| Orukeet's own runtime (parity reference) | `~/Models/orukeet/runtime-metal-998c3376955a`, model `~/Models/orukeet/models/orukeet-v0.1.0-q8.gguf` |
+| Orukeet's own runtime (parity reference) | output on the 40 dev clips: `results/dev_oruk.json` in the measurement receipts; runtime not installed (the pip wheel's `orukeet install --device auto --cache DIR` recreates `runtime-metal-998c3376955a`) |
 | Measurement receipts (bench JSON, feature run outputs, logs, port scripts) | `~/works/artifacts/orukeet-metal/measurements-20261108` |
 | Team skill | `fornace-speech` |
 | Family | `~/works/repos/melband-metal`, `~/works/repos/reuse-metal` |
