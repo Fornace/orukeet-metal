@@ -1,4 +1,4 @@
-"""Assemble the orukeet release tree and its release.json (BLAKE3 per file, for the mac-models installer).
+"""Assemble the orukeet release tree and its release.json (BLAKE3 per file, for the fornace-models installer).
 
 usage: python3 -I tools/stage.py STAGE_DIR --store orukeet-YYYYMMDD --commit SHA \
            --orukeet-repo DIR --itn DIR --model ASR.gguf --model DIAR.gguf --model VAD.gguf \

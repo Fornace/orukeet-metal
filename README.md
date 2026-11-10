@@ -21,7 +21,7 @@ Parakeet TDT 0.6B v3, 25 European languages, punctuated output) is the default m
 On a Fornace Mac, through the model registry (binaries, libraries, models and grammars, BLAKE3-verified):
 
 ```bash
-cd ~/works/repos/mac-models && ./install.sh orukeet
+cd ~/works/repos/fornace-models && ./install.sh orukeet
 ~/Models/orukeet-current/bin/orukeet transcribe clip.wav
 ```
 

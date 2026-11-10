@@ -20,7 +20,7 @@ first; engineering log, measurements and rejected designs: `HANDOFF.md`.
 |---|---|
 | Code | `~/works/repos/orukeet-metal`, `matchbox::github/Fornace/orukeet-metal` |
 | Release (binaries, libraries, models, ITN grammars, licences, release.json) | R2 `fornace-models/orukeet-20261108/`, public `https://pub-06296f388be24ad49bd4b3555598523b.r2.dev/orukeet-20261108/` |
-| Local install | `~/Models/orukeet-current` via `~/works/repos/mac-models/install.sh orukeet` |
+| Local install | `~/Models/orukeet-current` via `~/works/repos/fornace-models/install.sh orukeet` |
 | Release staging copy | `~/works/artifacts/fornace-audio-releases/orukeet-20261108` |
 | Upstream sources | `~/works/reference/NeMo-Speech.cpp`, `~/works/reference/orukeet` (Oruk-AI, read-only) |
 | Orukeet's own runtime (parity reference) | output on the 40 dev clips: `results/dev_oruk.json` in the measurement receipts; runtime not installed (the pip wheel's `orukeet install --device auto --cache DIR` recreates `runtime-metal-998c3376955a`) |
